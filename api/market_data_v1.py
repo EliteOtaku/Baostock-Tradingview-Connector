@@ -1,6 +1,6 @@
 """Baostock / TradingView V1 行情协议路由与字段转换。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from uuid import uuid4
 import os
@@ -341,6 +341,67 @@ def _search_baostock(request: InstrumentSearchRequest) -> pm.InstrumentSearchDat
         raise _UpstreamError(str(exc)) from exc
     return _search_data([_instrument(entry.code, entry.code_name) for entry in entries])
 
+
+# Baostock 日期型周期没有 latest/offset 参数，按由近到远的窗口渐进回溯；1990 年仅作兜底。
+_BAOSTOCK_HISTORY_FLOOR = date(1990, 1, 1)
+_BAOSTOCK_HISTORY_LOOKBACK_YEARS = (3, 10, 20)
+# 单次日线切片不超过 7 个日历年（约 1700 根，小于 Baostock 单页 2000 根），避免多页长范围查询卡住。
+_BAOSTOCK_FETCH_SLICE_YEARS = 7
+
+
+def _baostock_history_starts(end_date: str) -> list[str]:
+    """返回 Baostock 日/周/月线由近到远的查询起点，最后兜底到 1990-01-01。"""
+    end = date.fromisoformat(end_date)
+    starts: list[str] = []
+    for years in _BAOSTOCK_HISTORY_LOOKBACK_YEARS:
+        try:
+            candidate = end.replace(year=end.year - years)
+        except ValueError:
+            candidate = end.replace(year=end.year - years, day=28)
+        start = max(candidate, _BAOSTOCK_HISTORY_FLOOR).isoformat()
+        if not starts or starts[-1] != start:
+            starts.append(start)
+    floor = _BAOSTOCK_HISTORY_FLOOR.isoformat()
+    if starts[-1] != floor:
+        starts.append(floor)
+    return starts
+
+
+def _baostock_rows(
+    stock_code: str,
+    start_date: str,
+    end_date: str,
+    frequency: str,
+    adjustflag: str,
+) -> list[dict[str, object]]:
+    """查询一段 Baostock K 线并转换为协议条目。"""
+    result = get_stock_k_data(
+        stock_code=stock_code,
+        start_date=start_date,
+        end_date=end_date,
+        frequency=frequency,
+        adjustflag=adjustflag,
+    )
+    if not result.get("success"):
+        raise _UpstreamError(result.get("error_msg", "Baostock query failed"))
+    items: list[dict[str, object]] = []
+    for row in result.get("data", []):
+        items.append(
+            _bar_item(
+                timestamp=_timestamp_ms(row),
+                open=_number(row.get("open")),
+                high=_number(row.get("high")),
+                low=_number(row.get("low")),
+                close=_number(row.get("close")),
+                volume=_number(row.get("volume")),
+                turnover=_number(row.get("amount")),
+                changePercent=_number(row.get("pctChg")),
+                turnoverRate=_number(row.get("turn")),
+            )
+        )
+    return items
+
+
 def _fetch_baostock_bars(request: BarRequest) -> pm.BarsData:
     """读取 Baostock 历史 K 线并映射为协议 BarsData。"""
     period = request.period.root
@@ -356,32 +417,66 @@ def _fetch_baostock_bars(request: BarRequest) -> pm.BarsData:
     stock_code = ref.get("stockCode")
     if not isinstance(stock_code, str) or not stock_code:
         raise _RequestError("instrument.providerRef.stockCode is required")
-    result = get_stock_k_data(
-        stock_code=stock_code,
-        start_date=_bar_window_start(request.beforeTimestamp, request.limit, period),
-        end_date=_bar_window_end(request.beforeTimestamp),
-        frequency=frequency,
-        adjustflag={"qfq": "2", "hfq": "1", "none": "3"}[adjustment],
-    )
-    if not result.get("success"):
-        raise _UpstreamError(result.get("error_msg", "Baostock query failed"))
-    items = []
-    for row in result.get("data", []):
-        timestamp = _timestamp_ms(row)
-        items.append(
-            _bar_item(
-                timestamp=timestamp,
-                open=_number(row.get("open")),
-                high=_number(row.get("high")),
-                low=_number(row.get("low")),
-                close=_number(row.get("close")),
-                volume=_number(row.get("volume")),
-                turnover=_number(row.get("amount")),
-                changePercent=_number(row.get("pctChg")),
-                turnoverRate=_number(row.get("turn")),
+    adjustflag = {"qfq": "2", "hfq": "1", "none": "3"}[adjustment]
+    end_date = _bar_window_end(request.beforeTimestamp)
+    end_day = date.fromisoformat(end_date)
+    items: list[dict[str, object]] = []
+    if period == "D":
+        # 日线先取近 3 年；不足 limit 时只补更早的切片，使覆盖范围陆续扩到 10 年、20 年、1990。
+        # 每个切片不超过 7 个日历年（约 1700 根，小于 Baostock 单页 2000 根），
+        # 避免对超长日期范围做整段查询或跨页翻页，否则上游可能长时间不返回。
+        if end_day < _BAOSTOCK_HISTORY_FLOOR:
+            items = _baostock_rows(
+                stock_code,
+                _BAOSTOCK_HISTORY_FLOOR.isoformat(),
+                end_date,
+                frequency,
+                adjustflag,
             )
+            items = _paginate_bars(items, request.limit, request.beforeTimestamp)
+        else:
+            coverage_starts = [date.fromisoformat(start) for start in _baostock_history_starts(end_date)]
+            slice_end = end_day
+            for coverage_start in coverage_starts:
+                while slice_end >= coverage_start:
+                    try:
+                        candidate = slice_end.replace(year=slice_end.year - _BAOSTOCK_FETCH_SLICE_YEARS)
+                    except ValueError:
+                        candidate = slice_end.replace(year=slice_end.year - _BAOSTOCK_FETCH_SLICE_YEARS, day=28)
+                    start = max(candidate, coverage_start)
+                    items.extend(
+                        _baostock_rows(
+                            stock_code,
+                            start.isoformat(),
+                            slice_end.isoformat(),
+                            frequency,
+                            adjustflag,
+                        )
+                    )
+                    items = _paginate_bars(items, request.limit, request.beforeTimestamp)
+                    slice_end = start - timedelta(days=1)
+                    if len(items) >= request.limit:
+                        break
+                if len(items) >= request.limit:
+                    break
+    elif period in {"W", "M"}:
+        # 周/月线由上游按完整历史聚合，用同一结束日期的前缀窗口向前扩，保持周期边界口径一致。
+        starts = _baostock_history_starts(end_date)
+        for index, start_date in enumerate(starts):
+            rows = _baostock_rows(stock_code, start_date, end_date, frequency, adjustflag)
+            items = _paginate_bars(rows, request.limit, request.beforeTimestamp)
+            if len(items) >= request.limit or index == len(starts) - 1:
+                break
+    else:
+        # 分钟线沿用原估算窗口，只查一次。
+        rows = _baostock_rows(
+            stock_code,
+            _bar_window_start(request.beforeTimestamp, request.limit, period),
+            end_date,
+            frequency,
+            adjustflag,
         )
-    items = _paginate_bars(items, request.limit, request.beforeTimestamp)
+        items = _paginate_bars(rows, request.limit, request.beforeTimestamp)
     return _bars_data(items, request.limit)
 
 # ---------- finshare 期货 ----------
